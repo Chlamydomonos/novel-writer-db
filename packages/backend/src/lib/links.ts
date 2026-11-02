@@ -209,22 +209,33 @@ export function isDocumentPath(path: string): boolean {
 /**
  * 逐个重写正文中的链接目标，保留链接文本与标题等其余部分原样。
  *
- * `rewrite` 收到**解码后的目标**与原始形态；返回 `null` 表示该处保持不变，
- * 返回字符串则作为新目标（会被 `encodeLinkHref` 编码后填回 `[文本](目标)` 中）。
+ * `sourceDir` 是这段正文"写作时所在目录"（相对链接的解析基准）。
+ * `rewrite` 收到：
+ * - `absolute`：解析后的**绝对路径**（如 `/设定/人物.md`），可直接与文档路径比较；
+ * - `kind`：原文写法（`'absolute' | 'relative'`）；
+ * - `rawPath`：解码后的原始目标（如 `../大纲/人物.md`），重写时可参考原风格。
+ *
+ * 返回 `null` 表示该处保持不变，返回字符串则作为新目标（会被 `encodeLinkHref`
+ * 编码后填回 `[文本](目标)` 中）。无法解析的链接（如 `..` 越出根目录）不参与重写。
  *
  * 若没有任何匹配被重写，原样返回输入字符串（便于调用方判断是否变化）。
  */
 export function rewriteTextLinks(
     text: string,
-    rewrite: (path: string, kind: 'absolute' | 'relative') => string | null,
+    sourceDir: string,
+    rewrite: (absolute: string, kind: 'absolute' | 'relative', rawPath: string) => string | null,
 ): string {
     const matches = collectLinkMatches(text);
     let out = '';
     let cursor = 0;
+    let changed = false;
 
     for (const match of matches) {
         if (match.path === null) continue;
-        const replacement = rewrite(match.path, match.kind);
+        const absolute = resolveLinkPath(match.path, sourceDir);
+        if (absolute === null) continue;
+
+        const replacement = rewrite(absolute, match.kind, match.path);
         if (replacement === null) continue;
 
         // 从 raw 中拆出 `[文本](` 与目标后的尾部（`)` 或 ` "标题")`），只替换目标部分
@@ -234,9 +245,10 @@ export function rewriteTextLinks(
 
         out += text.slice(cursor, match.index) + head + encodeLinkHref(replacement) + tail;
         cursor = match.index + match.raw.length;
+        changed = true;
     }
 
-    if (cursor === 0) return text; // 没有任何匹配被重写
+    if (!changed) return text; // 没有任何匹配被重写
     out += text.slice(cursor);
     return out;
 }

@@ -1,6 +1,5 @@
 import { Op, type Transaction } from '@sequelize/core';
 import {
-    DELETED_LINK_TARGET,
     NOVEL_ARCHIVE_FORMAT,
     NOVEL_ARCHIVE_VERSION,
     ROOT_CATEGORY_NAMES,
@@ -160,41 +159,13 @@ export class Novel {
         return { dirNames, dirPath: '/' + dirNames.join('/'), name };
     }
 
-    // 宽容地检查"某绝对路径对应的文档是否真实存在"：
-    // 目录链或文档不存在时静默返回 false（与会抛错的 findCategory 不同），供链接解析使用。
-    private async linkTargetExists(target: string, transaction: Transaction) {
-        if (!isDocumentPath(target)) {
-            return false;
-        }
-
-        const parts = target.split('/').filter((p) => p.length > 0);
-        const name = parts.at(-1)!;
-
-        let currentId: number | undefined = undefined;
-        for (let i = 0; i < parts.length - 1; i++) {
-            const dirName = parts[i]!;
-            let model: Category | null;
-            if (currentId === undefined) {
-                model = await Category.findOne({ where: { novelId: this.id, name: dirName }, transaction });
-            } else {
-                model = await Category.findOne({ where: { parentId: currentId, name: dirName }, transaction });
-            }
-            if (!model) {
-                return false;
-            }
-            currentId = model.id;
-        }
-
-        const document = await Document.findOne({ where: { categoryId: currentId!, name }, transaction });
-        return document !== null;
-    }
-
     // 解析文档正文中的 Markdown 链接，整体替换该文档的链接记录（DocumentLink）。
     //
     // 解析规则：行内链接 `[文本](目标)`（含图片 `![替代](目标)`）；
-    // 仅保留**指向 `.md` 文件且目标文档真实存在**的链接，其余（外部 URL、锚点、
-    // 不存在的相对路径等）一律忽略。相对路径以源文档所在目录 `sourceDir` 为基准解析。
-    // 同一目标多次出现时去重存储。
+    // 仅保留**指向 `.md` 文件**的链接，其余（外部 URL、锚点、图片等）一律忽略。
+    // **不要求目标文档已存在**：指向尚未创建文档的链接同样入库（悬空链接），
+    // 等该路径下的文档日后被创建时，链接会自动生效（记录本身就是按绝对路径匹配的）。
+    // 相对路径以源文档所在目录 `sourceDir` 为基准解析。同一目标多次出现时去重存储。
     private async syncDocumentLinks(documentId: number, sourceDir: string, text: string, transaction: Transaction) {
         const targets = new Set<string>();
         for (const match of collectLinkMatches(text)) {
@@ -205,12 +176,7 @@ export class Novel {
             if (absolute === null || !isDocumentPath(absolute)) {
                 continue;
             }
-            if (targets.has(absolute)) {
-                continue;
-            }
-            if (await this.linkTargetExists(absolute, transaction)) {
-                targets.add(absolute);
-            }
+            targets.add(absolute);
         }
 
         await DocumentLink.destroy({ where: { documentId }, transaction });
@@ -695,7 +661,8 @@ export class Novel {
                     const collection = await chroma.getCollection({ name: `category_${rootId}`, embeddingFunction });
                     const text = (await collection.get({ ids: [inboundDocId.toString()] })).documents[0] ?? '';
 
-                    const newText = rewriteTextLinks(text, (target, kind) => {
+                    // 以入链文档自身所在目录为基准解析相对链接，回调收到的是绝对路径。
+                    const newText = rewriteTextLinks(text, dirPath, (target, kind) => {
                         if (target !== from) {
                             return null;
                         }
@@ -709,7 +676,8 @@ export class Novel {
 
                 // 5) 重写自身正文：指向旧路径的链接（自链接）改指新位置；
                 //    其余相对链接换算成相对新目录的写法，保证解析结果（绝对目标）不变。
-                const selfText = rewriteTextLinks(oldText, (target, kind) => {
+                //    注意：旧正文中的相对链接以**旧目录** `src.dirPath` 为基准解析。
+                const selfText = rewriteTextLinks(oldText, src.dirPath, (target, kind) => {
                     if (target === from) {
                         return kind === 'absolute' ? to : relativeHrefFrom(dstDirPath, to);
                     }
@@ -719,7 +687,7 @@ export class Novel {
                     return null; // 绝对链接且指向其他文档：保持不变
                 });
 
-                // 6) 更新文档行（先于链接同步：sync 校验 `to` 存在性时需要新位置已就位）
+                // 6) 更新文档行（先于链接同步，保证后续按新路径查询时数据已就位）
                 const model = await Document.findByPk(documentId, { transaction });
                 if (!model) {
                     throw new Error('移动文档时发生未知错误');
@@ -856,10 +824,9 @@ export class Novel {
 
             const documentId = document.id;
 
-            // 链接维护：清理该文档自身的出链；把所有指向它的链接记录目标改写为 'deleted'。
-            // （不重写引用文档的正文：正文里的链接下次编辑时按解析规则自然失效。）
+            // 链接维护：只清理该文档自身的出链。指向它的入链保持原目标路径不变（成为悬空链接）：
+            // 若同一路径下日后重新创建文档，这些链接会自动重新生效。
             await DocumentLink.destroy({ where: { documentId }, transaction });
-            await DocumentLink.update({ target: DELETED_LINK_TARGET }, { where: { target: path }, transaction });
 
             await document.destroy({ transaction });
             return documentId;
@@ -894,29 +861,15 @@ export class Novel {
         };
         await findFiles(id);
 
-        // 收集将被删除的文档的绝对路径，用于把指向它们的链接记录目标改写为 'deleted'
-        const documentPaths: string[] = [];
-        for (const documentId of documentIds) {
-            const model = await Document.findByPk(documentId);
-            if (model) {
-                documentPaths.push(`${await this.getCategoryPath(model.categoryId)}/${model.name}`);
-            }
-        }
-
         const db = await getDB();
         const chroma = await getChroma();
         const collection = await chroma.getCollection({ name: `category_${rootId}`, embeddingFunction });
 
         await db.transaction(async (transaction) => {
-            // 链接维护：清理被删文档自身的出链；指向它们的入链目标改写为 'deleted'（语义与 deleteDocument 一致）
+            // 链接维护：只清理被删文档自身的出链；指向它们的入链保持原目标路径（悬空链接），
+            // 语义与 deleteDocument 一致：同路径文档日后重建时链接自动恢复。
             if (documentIds.length > 0) {
                 await DocumentLink.destroy({ where: { documentId: { [Op.in]: documentIds } }, transaction });
-            }
-            if (documentPaths.length > 0) {
-                await DocumentLink.update(
-                    { target: DELETED_LINK_TARGET },
-                    { where: { target: { [Op.in]: documentPaths } }, transaction },
-                );
             }
 
             await Document.destroy({ where: { id: { [Op.in]: documentIds } }, transaction });

@@ -211,7 +211,7 @@ Content-Type: application/json
 
 响应：`204 No Content`。自动创建中间目录，但**禁止写入根目录本身**（路径必须 `splitted.length >= 2`）。
 
-> 写入（含编辑）时后端会自动解析正文中的 Markdown 链接（仅保留指向真实存在的 `.md` 文件的链接）并存入 `DocumentLink`，供移动/删除文档时维护。
+> 写入（含编辑）时后端会自动解析正文中的 Markdown 链接（保留指向 `.md` 文件的链接，不要求目标已存在）并存入 `DocumentLink`，供移动/删除文档时维护。
 
 ### 正则编辑文档
 
@@ -273,7 +273,7 @@ Content-Type: application/json
 DELETE /api/novels/:novelId/documents?path=/正文/序章.md
 ```
 
-响应：`204 No Content`。删除后，指向该文档的所有链接记录目标会被改写为 `'deleted'`（正文不改写）。
+响应：`204 No Content`。删除后，指向该文档的链接记录保持原路径（变为悬空链接，同路径文档重建后自动恢复），正文不改写。
 
 ### 删除目录
 

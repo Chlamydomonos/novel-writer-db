@@ -315,7 +315,7 @@ export function registerNovelTools(server: McpServer): void {
         {
             description:
                 '删除一个 `.md` 文档。`path` 为绝对文件路径。' +
-                '删除后，所有指向该文档的链接记录的目标会被改写为 `deleted`。' +
+                '删除后，指向该文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复。' +
                 '成功返回 `{ ok: true }`。',
             inputSchema: z.object({
                 path: PathField.describe('绝对文件路径，必须以 `.md` 结尾'),

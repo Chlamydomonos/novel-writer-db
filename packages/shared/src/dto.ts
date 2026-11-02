@@ -181,14 +181,6 @@ export interface EditDocumentRequest {
 // 文档链接（自动解析维护）
 // ===========================================================================
 
-/**
- * `DocumentLink` 入链目标在指向文档被删除后被改写成的字面量。
- *
- * 普通目标为以 `/` 开头的绝对路径，与该字面量无歧义。链接表由后端在写入/编辑文档时
- * 自动解析维护，不对 API 直接暴露写入接口。
- */
-export const DELETED_LINK_TARGET = 'deleted';
-
 /** 移动（含重命名）文档请求体，对应 `POST /api/novels/:id/move`。 */
 export interface MoveDocumentRequest {
     /** 源文档绝对路径，如 `/设定/人物卡.md`。 */

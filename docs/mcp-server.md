@@ -146,7 +146,7 @@ v2 把 handler 第二参数从 `extra` 改名为 `ctx`，且 `extra.requestInfo?
 | `path` | string | 绝对文件路径 |
 | `text` | string | 完整正文     |
 
-返回：成功 `{ ok: true }` 或空。写入后自动解析正文中的 Markdown 链接（仅保留指向真实存在的 `.md` 文件的链接）并存入 `DocumentLink`。
+返回：成功 `{ ok: true }` 或空。写入后自动解析正文中的 Markdown 链接（保留指向 `.md` 文件的链接，不要求目标已存在）并存入 `DocumentLink`。
 
 ### `edit_document`
 
@@ -174,7 +174,7 @@ v2 把 handler 第二参数从 `extra` 改名为 `ctx`，且 `extra.requestInfo?
 
 ### `delete_document`
 
-删除一个 `.md` 文档。删除后，指向该文档的所有链接记录目标会被改写为 `'deleted'`（正文不改写）。
+删除一个 `.md` 文档。删除后，指向该文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复（正文不改写）。
 
 | 入参   | 类型   | 说明         |
 | ------ | ------ | ------------ |
