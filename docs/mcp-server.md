@@ -46,19 +46,24 @@ v2 把 handler 第二参数从 `extra` 改名为 `ctx`，且 `extra.requestInfo?
 
 依据 `novel.ts` 中各方法的注释，**暴露给 LLM** 的方法（含 getter）为：
 
-| `Novel` 成员                         | 对应 MCP 工具     | 暴露原因             |
-| ------------------------------------ | ----------------- | -------------------- |
-| `name` / `info`（getter）            | `get_info`        | 读取小说基本信息     |
-| `writeInfo(newInfo)`                 | `write_info`      | 修改小说基本信息     |
-| `editInfo(regex, replace, flags)`    | `edit_info`       | 正则编辑小说基本信息 |
-| `list(path, recursive)`              | `list`            | 列出目录             |
-| `read(paths)`                        | `read_documents`  | 批量读文档           |
-| `search(rootCategory, texts, limit)` | `search`          | 语义检索             |
-| `write(path, text)`                  | `write_document`  | 写文档（创建/覆盖）  |
-| `edit(path, regex, replace, flags)`  | `edit_document`   | 正则替换编辑文档     |
-| `moveDocument(from, to)`             | `move_document`   | 移动文档并改写链接   |
-| `deleteDocument(path)`               | `delete_document` | 删除文档             |
-| `deleteCategory(path)`               | `delete_category` | 删除目录（非根）     |
+| `Novel` 成员                         | 对应 MCP 工具     | 暴露原因                |
+| ------------------------------------ | ----------------- | ----------------------- |
+| `name` / `info`（getter）            | `get_info`        | 读取小说基本信息        |
+| `writeInfo(newInfo)`                 | `write_info`      | 修改小说基本信息        |
+| `editInfo(regex, replace, flags)`    | `edit_info`       | 正则编辑小说基本信息    |
+| `list(path, recursive)`              | `list`            | 列出目录                |
+| `read(paths)`                        | `read_documents`  | 批量读文档              |
+| `search(rootCategory, texts, limit)` | `search`          | 语义检索                |
+| `write(path, text)`                  | `write_document`  | 批量写文档（创建/覆盖） |
+| `edit(path, regex, replace, flags)`  | `edit_document`   | 正则替换编辑文档        |
+| `moveDocument(from, to)`             | `move_document`   | 批量移动文档并改写链接  |
+| `deleteDocument(path)`               | `delete_document` | 批量删除文档            |
+| `deleteCategory(path)`               | `delete_category` | 删除目录（非根）        |
+
+> `write_document` / `move_document` / `delete_document` 在**工具层**把单个业务方法包装成批量接口：
+> 按数组顺序逐项执行，单项失败不中断整批，统一返回 `{ ok, results }`；只要有一项失败，
+> 整体以 `isError: true` 回传（但 content 仍是完整 JSON，LLM 可逐项检查后重试失败项）。
+> `delete_category` 保持单目录（本身已是递归删除）。
 
 **禁止暴露**（带 `// 该接口不暴露给LLM` 注释）：
 
@@ -139,14 +144,14 @@ v2 把 handler 第二参数从 `extra` 改名为 `ctx`，且 `extra.requestInfo?
 
 ### `write_document`
 
-整体覆盖（或创建）一个 `.md` 文档；中间目录会自动创建。
+批量整体覆盖（或创建）`.md` 文档；中间目录会自动创建。
 
-| 入参   | 类型   | 说明         |
-| ------ | ------ | ------------ |
-| `path` | string | 绝对文件路径 |
-| `text` | string | 完整正文     |
+| 入参        | 类型                               | 说明                                  |
+| ----------- | ---------------------------------- | ------------------------------------- |
+| `documents` | `{ path: string, text: string }[]` | 待写入文档数组，至少 1 项；按顺序写入 |
 
-返回：成功 `{ ok: true }` 或空。写入后自动解析正文中的 Markdown 链接（保留指向 `.md` 文件的链接，不要求目标已存在）并存入 `DocumentLink`。
+返回：`{ ok: boolean, results: ({ path, ok: true } | { path, ok: false, error: { type, message } })[] }`。
+同一路径在数组中多次出现时，后者覆盖前者。写入后自动解析正文中的 Markdown 链接（指向 `.md` 文件的链接都会记录，不要求目标已存在）并存入 `DocumentLink`。
 
 ### `edit_document`
 
@@ -163,24 +168,25 @@ v2 把 handler 第二参数从 `extra` 改名为 `ctx`，且 `extra.requestInfo?
 
 ### `move_document`
 
-移动（含重命名）一个 `.md` 文档；目标中间目录不存在时自动创建。自动把所有指向旧路径的 Markdown 链接改指新位置（相关文档正文同步重写并重新嵌入），链接记录与新正文保持一致。
+批量移动（含重命名）`.md` 文档；目标中间目录不存在时自动创建。每次移动后自动把所有指向旧路径的 Markdown 链接改指新位置（相关文档正文同步重写并重新嵌入），链接记录与新正文保持一致。
 
-| 入参   | 类型   | 说明             |
-| ------ | ------ | ---------------- |
-| `path` | string | 源文档绝对路径   |
-| `to`   | string | 目标文档绝对路径 |
+| 入参    | 类型                             | 说明                                      |
+| ------- | -------------------------------- | ----------------------------------------- |
+| `moves` | `{ path: string, to: string }[]` | 待移动文档数组，至少 1 项；按顺序依次执行 |
 
-返回：成功 `{ ok: true, from, to, updatedLinks }`；目标位置已有同名文档抛 `ExistError`。
+返回：`{ ok: boolean, results: ({ path, to, ok: true, updatedLinks } | { path, to, ok: false, error })[] }`；目标位置已有同名文档时该项抛 `ExistError`。
+
+> 按数组顺序执行，因此支持链式移动（前一项的 `to` 作为后一项的 `path`），可先把目标位置腾空再移入。
 
 ### `delete_document`
 
-删除一个 `.md` 文档。删除后，指向该文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复（正文不改写）。
+批量删除 `.md` 文档。删除后，指向被删文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复（正文不改写）。
 
-| 入参   | 类型   | 说明         |
-| ------ | ------ | ------------ |
-| `path` | string | 绝对文件路径 |
+| 入参    | 类型     | 说明                                |
+| ------- | -------- | ----------------------------------- |
+| `paths` | string[] | 待删除的绝对文件路径数组，至少 1 项 |
 
-返回：成功空。
+返回：`{ ok: boolean, results: ({ path, ok: true } | { path, ok: false, error })[] }`。
 
 ### `delete_category`
 
@@ -285,17 +291,17 @@ path 必须为绝对路径（如 `/设定`）。recursive 为 true 时向下递�
 
 ## 与 HTTP API 的对照
 
-| MCP 工具          | 等价 HTTP API                                    | 备注       |
-| ----------------- | ------------------------------------------------ | ---------- |
-| `get_info`        | `GET /api/novels/:id`                            |            |
-| `list`            | `GET /api/novels/:id/list`                       | 入参等价   |
-| `read_documents`  | `POST /api/novels/:id/read`                      |            |
-| `search`          | `POST /api/novels/:id/search`                    |            |
-| `write_document`  | `POST /api/novels/:id/write`                     |            |
-| `edit_document`   | `POST /api/novels/:id/edit`                      |            |
-| `move_document`   | `POST /api/novels/:id/move`                      |            |
-| `delete_document` | `DELETE /api/novels/:id/documents`               |            |
-| `delete_category` | `DELETE /api/novels/:id/categories`              |            |
-| `write_info`      | `PATCH /api/novels/:id` (body.info)              |            |
-| `edit_info`       | `PATCH /api/novels/:id` (body.infoEdit)          |            |
-| —（不暴露）       | `GET/POST /api/novels`、`DELETE /api/novels/:id` | 仅前端可见 |
+| MCP 工具          | 等价 HTTP API                                    | 备注                  |
+| ----------------- | ------------------------------------------------ | --------------------- |
+| `get_info`        | `GET /api/novels/:id`                            |                       |
+| `list`            | `GET /api/novels/:id/list`                       | 入参等价              |
+| `read_documents`  | `POST /api/novels/:id/read`                      |                       |
+| `search`          | `POST /api/novels/:id/search`                    |                       |
+| `write_document`  | `POST /api/novels/:id/write`                     | MCP 为批量，HTTP 单篇 |
+| `edit_document`   | `POST /api/novels/:id/edit`                      |                       |
+| `move_document`   | `POST /api/novels/:id/move`                      | MCP 为批量，HTTP 单篇 |
+| `delete_document` | `DELETE /api/novels/:id/documents`               | MCP 为批量，HTTP 单篇 |
+| `delete_category` | `DELETE /api/novels/:id/categories`              |                       |
+| `write_info`      | `PATCH /api/novels/:id` (body.info)              |                       |
+| `edit_info`       | `PATCH /api/novels/:id` (body.infoEdit)          |                       |
+| —（不暴露）       | `GET/POST /api/novels`、`DELETE /api/novels/:id` | 仅前端可见            |

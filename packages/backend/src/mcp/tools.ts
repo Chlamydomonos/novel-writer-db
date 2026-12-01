@@ -14,6 +14,9 @@
  *   （文档 §请求头与小说绑定）。
  * - 业务异常（包括 `EditFailError`）以 `isError: true` 的形式原样回传给 LLM，不抛协议层错误，
  *   便于 LLM 重试或放弃（文档 §安全与边界）。
+ * - `write_document` / `move_document` / `delete_document` 是**批量**接口：按数组顺序逐项执行，
+ *   单项失败不中断整批；统一返回 `{ ok, results }`，`ok` 为 `false` 时整体以 `isError` 回传，
+ *   便于 LLM 逐项检查失败原因。
  */
 
 import { z } from 'zod';
@@ -33,6 +36,16 @@ const PathField = z.string().min(1).startsWith('/');
 // ===========================================================================
 
 /**
+ * 提取异常的类型名与消息，供单条与批量两种结果共用。
+ */
+function errorInfo(err: unknown): { type: string; message: string } {
+    return {
+        type: err instanceof Error ? err.constructor.name : 'Unknown',
+        message: err instanceof Error ? err.message : String(err),
+    };
+}
+
+/**
  * 把任意抛出的错误转换为 `CallToolResult`，保留异常类名前缀，便于 LLM 识别。
  *
  * 文档明确要求把 `EditFailError` 等失败原样回传给 LLM，因此这里**不区分**错误类型，
@@ -40,12 +53,10 @@ const PathField = z.string().min(1).startsWith('/');
  * 对 LLM 而言反而更不友好。
  */
 function errorResult(err: unknown): CallToolResult {
-    const tag = err instanceof Error ? err.constructor.name : 'Unknown';
-    const message = err instanceof Error ? err.message : String(err);
-    const text = `[${tag}] ${message}`;
+    const { type, message } = errorInfo(err);
     return {
         isError: true,
-        content: [{ type: 'text', text }],
+        content: [{ type: 'text', text: `[${type}] ${message}` }],
     };
 }
 
@@ -59,6 +70,32 @@ function okResult(payload: unknown): CallToolResult {
     return {
         content: [{ type: 'text', text: JSON.stringify(payload) }],
     };
+}
+
+/**
+ * 逐项执行批量操作，并把每项的成功/失败汇总成 `{ ok, results }`。
+ *
+ * - 单项失败**不会**中断整批：其余项目继续执行，失败项记录为 `{ ok: false, error }`。
+ * - 只有全部成功时 `ok` 为 `true`；否则整体以 `isError` 回传，但 content 仍携带完整 results，
+ *   便于 LLM 精确判断哪些路径需要重试。
+ */
+async function runBatch<T>(
+    items: readonly T[],
+    run: (item: T) => Promise<Record<string, unknown>>,
+    describe: (item: T) => Record<string, unknown>,
+): Promise<CallToolResult> {
+    const results: Record<string, unknown>[] = [];
+    for (const item of items) {
+        try {
+            results.push({ ok: true, ...describe(item), ...(await run(item)) });
+        } catch (err) {
+            results.push({ ok: false, ...describe(item), error: errorInfo(err) });
+        }
+    }
+
+    const allOk = results.every((r) => r.ok === true);
+    const text = JSON.stringify({ ok: allOk, results });
+    return allOk ? { content: [{ type: 'text', text }] } : { isError: true, content: [{ type: 'text', text }] };
 }
 
 // ===========================================================================
@@ -223,28 +260,44 @@ export function registerNovelTools(server: McpServer): void {
     );
 
     // -----------------------------------------------------------------------
-    // write_document —— 整体覆盖（或创建）一个 .md 文档
+    // write_document —— 批量整体覆盖（或创建）.md 文档
     // -----------------------------------------------------------------------
     server.registerTool(
         'write_document',
         {
             description:
-                '整体覆盖或创建一个 `.md` 文档；中间目录会自动创建。' +
+                '批量整体覆盖或创建 `.md` 文档：`documents` 中每项为 `{ path, text }`，按数组顺序依次写入' +
+                '（同一路径出现多次时后者覆盖前者）。中间目录会自动创建。' +
                 '`path` 为绝对路径，必须以 `.md` 结尾，且路径项数不小于 2（如 `/设定/人物.md`）——' +
                 '该限制用于阻止形如 `/xxx.md` 的访问；对形如 `/设定/xxx.md` 的访问没有限制。' +
-                '保存后系统会自动解析正文中的 Markdown 链接（仅保留指向真实存在的 `.md` 文件的链接），' +
+                '保存后系统会自动解析正文中的 Markdown 链接（指向 `.md` 文件的链接都会记录，不要求目标已存在），' +
                 '并把链接关系存入数据库供移动/删除文档时维护。' +
-                '成功返回 `{ ok: true }`。',
+                '单项失败不会中断整批。返回 `{ ok, results }`：每项为 `{ path, ok: true }` 或 ' +
+                '`{ path, ok: false, error: { type, message } }`；`ok` 表示是否全部成功，只要有任意一项失败，' +
+                '整体结果即为 isError（请逐项检查 `results` 后重试失败项）。',
             inputSchema: z.object({
-                path: PathField.describe('绝对文件路径，必须以 `.md` 结尾'),
-                text: z.string().describe('完整正文'),
+                documents: z
+                    .array(
+                        z.object({
+                            path: PathField.describe('绝对文件路径，必须以 `.md` 结尾'),
+                            text: z.string().describe('完整正文'),
+                        }),
+                    )
+                    .min(1)
+                    .describe('待写入的文档数组，至少 1 项；按数组顺序写入'),
             }),
         },
-        async ({ path, text }, ctx) => {
+        async ({ documents }, ctx) => {
             try {
                 const novel = await getNovelFromHeaders(ctx.http?.req?.headers);
-                await novel.write(path, text);
-                return okResult({ ok: true });
+                return await runBatch(
+                    documents,
+                    async ({ path, text }) => {
+                        await novel.write(path, text);
+                        return { path };
+                    },
+                    ({ path }) => ({ path }),
+                );
             } catch (err) {
                 return errorResult(err);
             }
@@ -252,27 +305,45 @@ export function registerNovelTools(server: McpServer): void {
     );
 
     // -----------------------------------------------------------------------
-    // move_document —— 移动（含重命名）一个 .md 文档，自动改写指向它的链接
+    // move_document —— 批量移动（含重命名）.md 文档，自动改写指向它的链接
     // -----------------------------------------------------------------------
     server.registerTool(
         'move_document',
         {
             description:
-                '将一个 `.md` 文档移动到新路径（可同时换目录与改名）；目标中间目录不存在时自动创建。' +
-                '移动后系统会自动把所有指向旧路径的 Markdown 链接改指新位置' +
+                '批量移动 `.md` 文档到新路径（可同时换目录与改名）：`moves` 中每项为 `{ path, to }`，' +
+                '按数组顺序依次移动——因此可以把前一项的 `to` 作为后一项的 `path` 做链式移动' +
+                '（例如先把目标位置腾空再移入）。目标中间目录不存在时自动创建。' +
+                '每次移动后系统都会自动把所有指向旧路径的 Markdown 链接改指新位置' +
                 '（相关文档正文同步重写并重新嵌入），链接记录与新正文保持一致。' +
-                '若目标位置已有同名文档，返回 ExistError。' +
-                '成功返回 `{ ok: true, from, to, updatedLinks }`，其中 `updatedLinks` 为被改写的链接数。',
+                '若目标位置已有同名文档，该项返回 ExistError。' +
+                '单项失败不会中断整批。返回 `{ ok, results }`：每项为 ' +
+                '`{ path, to, ok: true, updatedLinks }` 或 `{ path, to, ok: false, error: { type, message } }`，' +
+                '`updatedLinks` 为该次被改写的链接数；`ok` 表示是否全部成功，只要有任意一项失败，' +
+                '整体结果即为 isError（请逐项检查 `results`）。',
             inputSchema: z.object({
-                path: PathField.describe('源文档绝对路径，必须以 `.md` 结尾'),
-                to: PathField.describe('目标文档绝对路径，必须以 `.md` 结尾'),
+                moves: z
+                    .array(
+                        z.object({
+                            path: PathField.describe('源文档绝对路径，必须以 `.md` 结尾'),
+                            to: PathField.describe('目标文档绝对路径，必须以 `.md` 结尾'),
+                        }),
+                    )
+                    .min(1)
+                    .describe('待移动的文档数组，至少 1 项；按数组顺序依次执行'),
             }),
         },
-        async ({ path, to }, ctx) => {
+        async ({ moves }, ctx) => {
             try {
                 const novel = await getNovelFromHeaders(ctx.http?.req?.headers);
-                const result = await novel.moveDocument(path, to);
-                return okResult({ ok: true, ...result });
+                return await runBatch(
+                    moves,
+                    async ({ path, to }) => {
+                        const result = await novel.moveDocument(path, to);
+                        return { path, to, from: result.from, updatedLinks: result.updatedLinks };
+                    },
+                    ({ path, to }) => ({ path, to }),
+                );
             } catch (err) {
                 return errorResult(err);
             }
@@ -308,24 +379,32 @@ export function registerNovelTools(server: McpServer): void {
     );
 
     // -----------------------------------------------------------------------
-    // delete_document —— 删除一个 .md 文档
+    // delete_document —— 批量删除 .md 文档
     // -----------------------------------------------------------------------
     server.registerTool(
         'delete_document',
         {
             description:
-                '删除一个 `.md` 文档。`path` 为绝对文件路径。' +
-                '删除后，指向该文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复。' +
-                '成功返回 `{ ok: true }`。',
+                '批量删除 `.md` 文档：`paths` 为绝对文件路径数组，至少 1 项，按数组顺序依次删除。' +
+                '删除后，指向被删文档的链接记录保持原路径（变为悬空链接），同路径文档日后重建时链接自动恢复。' +
+                '单项失败不会中断整批。返回 `{ ok, results }`：每项为 `{ path, ok: true }` 或 ' +
+                '`{ path, ok: false, error: { type, message } }`；`ok` 表示是否全部成功，只要有任意一项失败，' +
+                '整体结果即为 isError（请逐项检查 `results`）。',
             inputSchema: z.object({
-                path: PathField.describe('绝对文件路径，必须以 `.md` 结尾'),
+                paths: z.array(PathField).min(1).describe('待删除的绝对文件路径数组，至少 1 项'),
             }),
         },
-        async ({ path }, ctx) => {
+        async ({ paths }, ctx) => {
             try {
                 const novel = await getNovelFromHeaders(ctx.http?.req?.headers);
-                await novel.deleteDocument(path);
-                return okResult({ ok: true });
+                return await runBatch(
+                    paths,
+                    async (path) => {
+                        await novel.deleteDocument(path);
+                        return { path };
+                    },
+                    (path) => ({ path }),
+                );
             } catch (err) {
                 return errorResult(err);
             }
