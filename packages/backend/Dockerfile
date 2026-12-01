@@ -28,27 +28,41 @@ RUN pnpm --filter @novel-writer/shared build
 RUN pnpm --filter backend build
 
 # ---------------------------------------------------------------------------
-# runtime stage：仅装生产依赖，跑编译产物
+# prod-deps stage：只安装生产依赖（含 native 模块的下载/编译）。
+# 工具链只存在于本阶段，不会被 runtime 继承。
+# ---------------------------------------------------------------------------
+FROM node:22-alpine AS prod-deps
+WORKDIR /app
+
+# sqlite3@5.1.7 的 install 脚本是 `prebuild-install || node-gyp rebuild`：
+# Alpine(musl) 有官方 napi-v6-linuxmusl-x64 预编译包，通常直接下载即可；
+# 网络不可达时回退源码编译，所以构建工具链只留在本阶段。
+RUN apk add --no-cache python3 make g++ sqlite-dev
+
+RUN corepack enable
+
+# 只需要 workspace 清单，不需要源码
+COPY pnpm-workspace.yaml package.json pnpm-lock.yaml ./
+COPY packages/shared/package.json  ./packages/shared/package.json
+COPY packages/backend/package.json ./packages/backend/package.json
+
+RUN pnpm install --frozen-lockfile --prod
+
+# ---------------------------------------------------------------------------
+# runtime stage：无编译工具链、无 pnpm，只跑编译产物
 # ---------------------------------------------------------------------------
 FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
-# 生产依赖中的 @sequelize/sqlite3 仍是 native 模块，pnpm install --prod 时会重新编译
-RUN apk add --no-cache python3 make g++ sqlite-dev
+# 直接拷入已装好的生产依赖（native 绑定已编译完成）。
+# pnpm 的 node_modules 内部是相对符号链接，保持同样的目录结构即可正确解析。
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY --from=prod-deps /app/packages   ./packages
 
-RUN corepack enable
-
-# 仅保留运行所需清单文件与产物
-COPY --from=build /app/package.json            /app/package.json
-COPY --from=build /app/pnpm-workspace.yaml     /app/pnpm-workspace.yaml
-COPY --from=build /app/pnpm-lock.yaml          /app/pnpm-lock.yaml
-COPY --from=build /app/packages/backend/package.json /app/packages/backend/package.json
-COPY --from=build /app/packages/backend/dist   /app/packages/backend/dist
-COPY --from=build /app/packages/shared/package.json  /app/packages/shared/package.json
-COPY --from=build /app/packages/shared/dist    /app/packages/shared/dist
-
-RUN pnpm install --frozen-lockfile --prod
+# 编译产物
+COPY --from=build /app/packages/backend/dist ./packages/backend/dist
+COPY --from=build /app/packages/shared/dist  ./packages/shared/dist
 
 # SQLite 数据卷挂载点（与 db/sequelize.ts 的 storage: '/data/db.sqlite3' 对齐）
 VOLUME ["/data"]
